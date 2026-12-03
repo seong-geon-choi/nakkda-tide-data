@@ -13,7 +13,7 @@ CDN(jsDelivr / GitHub Pages)에서 데이터를 받아 기기에 캐시한다.
 scripts/fetch_tides.py   수집 스크립트 (환경변수 KHOA_SERVICE_KEY 필요)
 scripts/stations.json    관측소 62개소 (code, name, lat, lng) — 앱과 동기
 data/DT_0001.json …      관측소별 조석예보 (오늘 전후 윈도우)
-data/m/DT_0001/202701.json …  관측소·월별 조석예보 (물때 달력용, 12개월 전 ~ 내년 12월)
+data/m/DT_0001/202701.json …  관측소·월별 조석예보 (물때 달력용, 이번 달 ~ 내년 12월, 계속 누적)
 data/manifest.json       생성시각·윈도우·월 범위·관측소 목록
 .github/workflows/update-tides.yml   매일 KST 20:17·22:17 자동 갱신(월 파일 채우기는 20~24시에만)
 ```
@@ -39,8 +39,8 @@ data/manifest.json       생성시각·윈도우·월 범위·관측소 목록
 
 ## 월 파일 (`data/m/<obsCode>/<yyyyMM>.json`)
 
-형식은 위와 같고 `"month": "202701"` 키가 더 있다. KHOA 한도 때문에 하루 최대 8,000건씩
-윈도우 → 가까운 미래 → 가까운 과거 순으로 채운다. 아직 없는 날은 파일에 빠져 있으므로
+형식은 위와 같고 `"month": "202701"` 키가 더 있다. KHOA 한도 때문에 저녁(KST 20~24시)에 하루 최대 8,000건씩
+윈도우 → 이번 달 → 다음 달들 순으로 채운다(지난 달은 받지 않음). 아직 없는 날은 파일에 빠져 있으므로
 앱이 그날만 KHOA에서 직접 받는다. 지난 예보값은 바뀌지 않아 한 번 받은 날은 다시 받지 않는다.
 
 ## CDN URL

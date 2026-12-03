@@ -8,8 +8,9 @@
 - 파일 형식({station,name,generated,days})은 그대로라 구버전 앱도 그대로 읽는다.
   `v`(형식 버전) 키를 더했다 — 앱은 모르는 키를 무시한다.
 - 물때 달력용 월 파일 `data/m/<관측소>/<yyyyMM>.json`: KHOA가 주는 기간
-  (MONTHS_BACK개월 전 1일 ~ 내년 12월 31일)을 받아 계속 쌓는다(지우지 않음).
-  윈도우 → 이번 달 → 다음 달들 → 지난 달들 순으로, **한 달씩 받을 때마다 바로 저장**한다.
+  (이번 달 1일 ~ 내년 12월 31일)을 받아 계속 쌓는다(지우지 않음). 지난 달은 받지 않는다.
+  윈도우 → 이번 달 → 다음 달들 순으로, **한 달씩 받을 때마다 바로 저장**한다.
+  KHOA가 아직 내주지 않는 달(예: 1월이 되면 내년 12월)은 1건 시험 호출로 알아채고 멈춘다.
   한도(MAX_CALLS)나 시간 제한(TIME_BUDGET_MIN)에 걸리면 거기서 멈추고 다음 실행이 잇는다.
   GitHub 러너↔data.go.kr은 시간 초과가 잦아, 처음 채우기는 국내 PC에서 돌리는 편이 빠르다.
   날짜가 아직 없는 월 파일은 앱이 그날만 KHOA에서 직접 받는다.
@@ -44,7 +45,6 @@ KEEP_PAST = 40        # 이미 받은 지난 날은 오늘-40까지 보관
 WORKERS = 6           # 동시 호출 수 (많으면 429 요청 과다가 난다)
 RETRIES = 4           # 503·시간 초과는 잠깐 쉬었다 다시 시도
 FORMAT_V = 2          # reqDate로 받은 파일 표시(이 값이 없으면 전부 다시 받음)
-MONTHS_BACK = 12      # 월 파일: 이만큼 지난 달 1일부터 (KHOA는 약 1년 반 전까지 줌)
 MAX_CALLS = int(os.environ.get("MAX_CALLS", "8000"))  # 실행당 호출 상한(개발키 10,000/일, 앱 폴백 몫 남김)
 # 월 파일 채우기(대량 호출)를 할 한국 시간대, 예: "20-24". 비우면 언제든.
 # 낮에는 개발·테스트용 호출 몫을 남기려고 Actions에서만 지정한다(한도는 자정 초기화).
@@ -154,10 +154,10 @@ def main():
     data_dir = ROOT / "data"
     month_dir = data_dir / "m"
 
-    # 받을 달: 이번 달 → 내년 12월까지 → 지난 달들(MONTHS_BACK까지)
+    # 받을 달: 이번 달 → 내년 12월까지 (지난 달은 받지 않음)
     cur = today.year * 12 + today.month - 1
     end = (today.year + 1) * 12 + 11
-    order = list(range(cur, end + 1)) + list(range(cur - 1, cur - MONTHS_BACK - 1, -1))
+    order = list(range(cur, end + 1))
     months = [f"{m // 12}{m % 12 + 1:02d}" for m in order]
 
     def month_days(ym):
@@ -239,6 +239,15 @@ def main():
                     if d not in existing[s["code"]]][:MAX_CALLS - calls]
             if not jobs:
                 continue
+            if name != "window" and len(jobs) == len(ymds) * len(STATIONS):
+                try:  # 처음 받는 달: KHOA가 아직 안 내준 달이면 한도 낭비 없이 멈춤
+                    probe = fetch_day(*jobs[0])
+                except Exception:  # noqa: BLE001 - 일시 오류면 그냥 진행
+                    probe = None
+                calls += 1
+                if probe == []:
+                    stop = f"{name}: KHOA 데이터 아직 없음"
+                    break
             t0 = time.time()
             bad = 0
             for code, ymd, ev in ex.map(lambda j: task(*j), jobs):
@@ -279,7 +288,7 @@ def main():
         json.dumps({
             "generated": gen,
             "window": [dates[0], dates[-1]],
-            "months": [months[-1], months[len(order) - MONTHS_BACK - 1]],
+            "months": [months[0], months[-1]],
             "stations": [s["code"] for s in STATIONS],
         }, ensure_ascii=False, indent=2),
         encoding="utf-8")

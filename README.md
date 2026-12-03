@@ -15,7 +15,7 @@ scripts/stations.json    관측소 62개소 (code, name, lat, lng) — 앱과 �
 data/DT_0001.json …      관측소별 조석예보 (오늘 전후 윈도우)
 data/m/DT_0001/202701.json …  관측소·월별 조석예보 (물때 달력용, 12개월 전 ~ 내년 12월)
 data/manifest.json       생성시각·윈도우·월 범위·관측소 목록
-.github/workflows/update-tides.yml   매일 KST 05:00 자동 갱신
+.github/workflows/update-tides.yml   매일 KST 20:17·22:17 자동 갱신(월 파일 채우기는 20~24시에만)
 ```
 
 ## 데이터 포맷 (`data/<obsCode>.json`)

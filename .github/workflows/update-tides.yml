@@ -2,7 +2,10 @@ name: update-tides
 
 on:
   schedule:
-    - cron: "0 20 * * *"   # 매일 UTC 20:00 = KST 05:00
+    # 한국 시간 20:17, 22:17. 정시는 붐벼 몇 시간씩 밀리므로 17분, 밀릴 때를 대비해 두 번.
+    # 낮(테스트 시간)에 KHOA 한도를 쓰지 않도록 월 파일 채우기는 FILL_HOURS에만 한다.
+    - cron: "17 11 * * *"
+    - cron: "17 13 * * *"
   workflow_dispatch: {}      # 수동 실행 버튼
 
 permissions:
@@ -25,6 +28,7 @@ jobs:
       - name: Fetch tide predictions
         env:
           KHOA_SERVICE_KEY: ${{ secrets.KHOA_SERVICE_KEY }}
+          FILL_HOURS: "20-24"
         run: python scripts/fetch_tides.py
 
       - name: Commit if changed

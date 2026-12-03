@@ -46,6 +46,9 @@ RETRIES = 4           # 503·시간 초과는 잠깐 쉬었다 다시 시도
 FORMAT_V = 2          # reqDate로 받은 파일 표시(이 값이 없으면 전부 다시 받음)
 MONTHS_BACK = 12      # 월 파일: 이만큼 지난 달 1일부터 (KHOA는 약 1년 반 전까지 줌)
 MAX_CALLS = int(os.environ.get("MAX_CALLS", "8000"))  # 실행당 호출 상한(개발키 10,000/일, 앱 폴백 몫 남김)
+# 월 파일 채우기(대량 호출)를 할 한국 시간대, 예: "20-24". 비우면 언제든.
+# 낮에는 개발·테스트용 호출 몫을 남기려고 Actions에서만 지정한다(한도는 자정 초기화).
+FILL_HOURS = os.environ.get("FILL_HOURS", "")
 QUOTA_429 = 30       # 재시도 끝에도 429인 건이 이만큼이면 하루 한도 초과로 보고 멈춤
 TIME_BUDGET_MIN = float(os.environ.get("TIME_BUDGET_MIN", "40"))  # 넘으면 새 달을 시작하지 않음
 
@@ -216,6 +219,12 @@ def main():
 
     # 묶음마다 받고 바로 저장: 윈도우 먼저(구버전 앱용), 그다음 달 단위
     batches = [("window", dates)] + [(ym, month_days(ym)) for ym in months]
+    if FILL_HOURS:
+        h0, h1 = (int(x) for x in FILL_HOURS.split("-"))
+        kst_hour = (datetime.datetime.now(datetime.timezone.utc).hour + 9) % 24
+        if not h0 <= kst_hour < h1:
+            log(f"한국 시간 {kst_hour}시 — 월 파일 채우기는 {FILL_HOURS}시에만, 윈도우만 받음")
+            batches = batches[:1]
     calls = fails = written = 0
     stop = None
     with ThreadPoolExecutor(max_workers=WORKERS) as ex:

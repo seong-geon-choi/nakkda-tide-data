@@ -8,8 +8,10 @@
 - 파일 형식({station,name,generated,days})은 그대로라 구버전 앱도 그대로 읽는다.
   `v`(형식 버전) 키를 더했다 — 앱은 모르는 키를 무시한다.
 - 물때 달력용 월 파일 `data/m/<관측소>/<yyyyMM>.json`: KHOA가 주는 기간
-  (MONTHS_BACK개월 전 1일 ~ 내년 12월 31일)을 미리 받아 둔다. 한 번에 다 받으면 한도를
-  넘으므로 하루 MAX_CALLS건씩, 윈도우 → 가까운 미래 → 가까운 과거 순으로 채운다.
+  (MONTHS_BACK개월 전 1일 ~ 내년 12월 31일)을 받아 계속 쌓는다(지우지 않음).
+  윈도우 → 이번 달 → 다음 달들 → 지난 달들 순으로, **한 달씩 받을 때마다 바로 저장**한다.
+  한도(MAX_CALLS)나 시간 제한(TIME_BUDGET_MIN)에 걸리면 거기서 멈추고 다음 실행이 잇는다.
+  GitHub 러너↔data.go.kr은 시간 초과가 잦아, 처음 채우기는 국내 PC에서 돌리는 편이 빠르다.
   날짜가 아직 없는 월 파일은 앱이 그날만 KHOA에서 직접 받는다.
 
 환경변수 KHOA_SERVICE_KEY 필요(GitHub Actions Secret).
@@ -25,6 +27,11 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+
+def log(*a):
+    print(*a, flush=True)  # Actions 로그에 바로 보이도록
+
+
 BASE = ("https://apis.data.go.kr/1192136/tideFcstHghLw/"
         "GetTideFcstHghLwApiService")
 KEY = os.environ.get("KHOA_SERVICE_KEY", "")
@@ -38,7 +45,9 @@ WORKERS = 6           # 동시 호출 수 (많으면 429 요청 과다가 난다
 RETRIES = 4           # 503·시간 초과는 잠깐 쉬었다 다시 시도
 FORMAT_V = 2          # reqDate로 받은 파일 표시(이 값이 없으면 전부 다시 받음)
 MONTHS_BACK = 12      # 월 파일: 이만큼 지난 달 1일부터 (KHOA는 약 1년 반 전까지 줌)
-MAX_CALLS = 8000      # 한 번 실행에 KHOA 호출 상한 (개발키 10,000/일, 앱 폴백 몫 남김)
+MAX_CALLS = int(os.environ.get("MAX_CALLS", "8000"))  # 실행당 호출 상한(개발키 10,000/일, 앱 폴백 몫 남김)
+QUOTA_429 = 30       # 재시도 끝에도 429인 건이 이만큼이면 하루 한도 초과로 보고 멈춤
+TIME_BUDGET_MIN = float(os.environ.get("TIME_BUDGET_MIN", "40"))  # 넘으면 새 달을 시작하지 않음
 
 
 def fetch_day(code, yyyymmdd):
@@ -131,27 +140,32 @@ def main():
     if not KEY:
         print("ERROR: KHOA_SERVICE_KEY not set", file=sys.stderr)
         return 1
+    started = time.time()
 
     today = datetime.date.today()
-    day = datetime.timedelta(days=1)
     dates = [(today + datetime.timedelta(days=d)).strftime("%Y%m%d")
              for d in range(-PAST, FUTURE + 1)]
-    m = today.year * 12 + today.month - 1 - MONTHS_BACK
-    first = datetime.date(m // 12, m % 12 + 1, 1)
-    last = datetime.date(today.year + 1, 12, 31)
-    future = [(today + datetime.timedelta(days=FUTURE) + day * i)
-              .strftime("%Y%m%d")
-              for i in range(1, (last - today).days - FUTURE + 1)]
-    past = [(today - datetime.timedelta(days=PAST) - day * i)
-            .strftime("%Y%m%d")
-            for i in range(1, (today - first).days - PAST + 1)]
     keep_from = (today - datetime.timedelta(days=KEEP_PAST)).strftime("%Y%m%d")
     gen = datetime.datetime.now(
         datetime.timezone.utc).isoformat(timespec="seconds")
     data_dir = ROOT / "data"
-    data_dir.mkdir(exist_ok=True)
-
     month_dir = data_dir / "m"
+
+    # 받을 달: 이번 달 → 내년 12월까지 → 지난 달들(MONTHS_BACK까지)
+    cur = today.year * 12 + today.month - 1
+    end = (today.year + 1) * 12 + 11
+    order = list(range(cur, end + 1)) + list(range(cur - 1, cur - MONTHS_BACK - 1, -1))
+    months = [f"{m // 12}{m % 12 + 1:02d}" for m in order]
+
+    def month_days(ym):
+        y, mo = int(ym[:4]), int(ym[4:])
+        d = datetime.date(y, mo, 1)
+        out = []
+        while d.month == mo:
+            out.append(d.strftime("%Y%m%d"))
+            d += datetime.timedelta(days=1)
+        return out
+
     existing = {}
     month_old = {}  # (code, yyyyMM) → 파일에 있던 days (바뀐 달만 다시 쓰려고)
     for s in STATIONS:
@@ -161,51 +175,84 @@ def main():
             month_old[(s["code"], f.stem)] = md
             days.update(md)
         existing[s["code"]] = days
-    # 날짜 순(가까운 날 먼저)으로, 같은 날은 관측소를 돌아가며
-    jobs = [(s["code"], ymd) for ymd in dates + future + past
-            for s in STATIONS if ymd not in existing[s["code"]]]
-    print(f"missing {len(jobs)} station-days, fetch {min(len(jobs), MAX_CALLS)}")
-    jobs = jobs[:MAX_CALLS]
 
-    # (station_code, ymd) 작업을 병렬로 호출. 러너↔data.go.kr 왕복지연이 커서
-    # 직렬로 돌리면 오래 걸리므로 동시 호출로 단축한다.
+    # 429는 초당 제한이면 재시도로 풀리지만, 하루 한도를 다 쓰면 계속 429다.
+    # 재시도 끝에도 429인 건이 쌓이면 한도 초과로 보고 남은 호출을 건너뛴다.
+    quota = {"429": 0}
+
     def task(code, ymd):
+        if quota["429"] >= QUOTA_429:
+            return code, ymd, []
         try:
             return code, ymd, fetch_day(code, ymd)
         except Exception as ex:  # noqa: BLE001 - 부분 실패 허용(다음 실행 때 다시 받음)
-            print(f"WARN {code} {ymd}: {ex}", file=sys.stderr)
+            if getattr(ex, "code", None) == 429:
+                quota["429"] += 1
+            log(f"WARN {code} {ymd}: {ex}")
             return code, ymd, []
 
-    fails = 0
+    def save_months(yms):
+        n = 0
+        for s in STATIONS:
+            code = s["code"]
+            alldays = clean(existing[code])
+            for ym in yms:
+                mdays = {d: alldays[d] for d in sorted(alldays) if d[:6] == ym}
+                if not mdays or month_old.get((code, ym)) == mdays:
+                    continue  # 그대로면 다시 쓰지 않음(커밋·CDN 변경 최소화)
+                f = month_dir / code / f"{ym}.json"
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(json.dumps({
+                    "station": code,
+                    "name": s["name"],
+                    "month": ym,
+                    "generated": gen,
+                    "v": FORMAT_V,
+                    "days": mdays,
+                }, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+                month_old[(code, ym)] = mdays
+                n += 1
+        return n
+
+    # 묶음마다 받고 바로 저장: 윈도우 먼저(구버전 앱용), 그다음 달 단위
+    batches = [("window", dates)] + [(ym, month_days(ym)) for ym in months]
+    calls = fails = written = 0
+    stop = None
     with ThreadPoolExecutor(max_workers=WORKERS) as ex:
-        for code, ymd, ev in ex.map(lambda j: task(*j), jobs):
-            if ev:
-                existing[code][ymd] = ev
-            else:
-                fails += 1
+        for name, ymds in batches:
+            if calls >= MAX_CALLS:
+                stop = f"호출 상한 {MAX_CALLS}"
+                break
+            if time.time() - started > TIME_BUDGET_MIN * 60:
+                stop = f"시간 제한 {TIME_BUDGET_MIN:g}분"
+                break
+            jobs = [(s["code"], d) for d in ymds for s in STATIONS
+                    if d not in existing[s["code"]]][:MAX_CALLS - calls]
+            if not jobs:
+                continue
+            t0 = time.time()
+            bad = 0
+            for code, ymd, ev in ex.map(lambda j: task(*j), jobs):
+                if ev:
+                    existing[code][ymd] = ev
+                else:
+                    bad += 1
+            calls += len(jobs)
+            fails += bad
+            n = save_months(sorted({d[:6] for d in ymds}))
+            written += n
+            log(f"{name}: {len(jobs)}건, 실패 {bad}, 월 파일 {n}개 저장, "
+                f"{time.time() - t0:.0f}초 (누적 {calls}건)")
+            if quota["429"] >= QUOTA_429:
+                stop = "하루 호출 한도 초과(429 계속)"
+                break
+            if bad > len(jobs) / 2:  # 서버 장애로 보임 → 다음 실행에 다시
+                stop = "실패가 절반 넘음(서버 장애)"
+                break
 
     total_days = 0
-    months_written = 0
     for s in STATIONS:
-        code = s["code"]
-        alldays = clean(existing[code])
-        by_month = {}
-        for ymd in sorted(alldays):
-            by_month.setdefault(ymd[:6], {})[ymd] = alldays[ymd]
-        for ym, mdays in by_month.items():
-            if month_old.get((code, ym)) == mdays:
-                continue  # 그대로면 다시 쓰지 않음(커밋·CDN 변경 최소화)
-            f = month_dir / code / f"{ym}.json"
-            f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text(json.dumps({
-                "station": code,
-                "name": s["name"],
-                "month": ym,
-                "generated": gen,
-                "v": FORMAT_V,
-                "days": mdays,
-            }, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-            months_written += 1
+        alldays = clean(existing[s["code"]])
         days = {ymd: ev for ymd, ev in alldays.items()
                 if keep_from <= ymd <= dates[-1]}
         (data_dir / f"{s['code']}.json").write_text(
@@ -218,18 +265,18 @@ def main():
             }, ensure_ascii=False, separators=(",", ":")),
             encoding="utf-8")
         total_days += len(days)
-        print(f"OK {s['code']} {s['name']} ({len(days)} days)")
 
     (data_dir / "manifest.json").write_text(
         json.dumps({
             "generated": gen,
             "window": [dates[0], dates[-1]],
-            "months": [first.strftime("%Y%m"), last.strftime("%Y%m")],
+            "months": [months[-1], months[len(order) - MONTHS_BACK - 1]],
             "stations": [s["code"] for s in STATIONS],
         }, ensure_ascii=False, indent=2),
         encoding="utf-8")
-    print(f"DONE {len(STATIONS)} stations, {total_days} station-days, "
-          f"{months_written} month files written, {fails} failed")
+    log(f"DONE {len(STATIONS)} stations, window {total_days} station-days, "
+        f"{calls} calls, {fails} failed, {written} month files written"
+        + (f" — 멈춤: {stop}" if stop else ""))
     return 0
 
 
